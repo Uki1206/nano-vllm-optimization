@@ -62,9 +62,16 @@ class ModelRunner:
             dist.barrier()      # 所有进程同步
             if self.rank == 0:
                 self.shm.unlink()  # rank0真正删除共享内存
-        if not self.enforce_eager:
+        if not self.enforce_eager and hasattr(self, "graphs"):
             del self.graphs, self.graph_pool  # 释放CUDA Graph
+            if hasattr(self, "graph_vars"):
+                del self.graph_vars
+        if hasattr(self, "kv_cache"):
+            del self.kv_cache
+        if hasattr(self, "model"):
+            del self.model
         torch.cuda.synchronize()  # 确保GPU工作结束
+        torch.cuda.empty_cache()
         dist.destroy_process_group()  # 销毁NCCL通信组
 
     def loop(self):
@@ -160,12 +167,13 @@ class ModelRunner:
                                     num_kv_heads, 
                                     head_dim)
 
-        # 把每一层attention的k_cache/v_cache指向这块统一的kv_cache
+        # 把每一层attention的k_cache/v_cache指向这块统一的kv_cache，并绑定 Decode Attention 后端
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
+                module.decode_attn_backend = config.decode_attn_backend
                 layer_id += 1
 
     def prepare_block_tables(self, seqs:list[Sequence]):
@@ -297,6 +305,7 @@ class ModelRunner:
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
+            graph_vars["block_tables"].fill_(-1)
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])

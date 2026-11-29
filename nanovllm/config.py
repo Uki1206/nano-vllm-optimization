@@ -14,6 +14,7 @@ class Config:
     enforce_eager: bool = False
     scheduler_backend: str = "baseline"
     cache_eviction_policy: str = "baseline"
+    decode_attn_backend: str = "flash_attn"
     prefill_budget_mode: str = "adaptive"
     min_prefill_budget: int = 64
     max_prefill_budget: int | None = None
@@ -29,14 +30,16 @@ class Config:
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
-        if self.scheduler_backend not in ("baseline", "mixed", "budgeted"):
+        if self.scheduler_backend not in ("baseline", "mixed", "budgeted", "hybrid"):
             raise ValueError(f"Unknown scheduler backend: {self.scheduler_backend}")
         if self.cache_eviction_policy not in ("baseline", "none", "fifo", "lru"):
             raise ValueError(f"Unknown cache_eviction_policy: {self.cache_eviction_policy}")
+        if self.decode_attn_backend not in ("flash_attn", "triton"):
+            raise ValueError(f"Unknown decode_attn_backend: {self.decode_attn_backend}")
         if self.scheduler_backend in ("mixed", "budgeted"):
             if self.tensor_parallel_size != 1 or not self.enforce_eager:
                 raise ValueError("mixed and budgeted schedulers require tensor_parallel_size=1 and enforce_eager=True")
-        if self.scheduler_backend == "budgeted":
+        if self.scheduler_backend in ("budgeted", "hybrid"):
             maximum = self.max_prefill_budget if self.max_prefill_budget is not None else self.max_num_batched_tokens
             initial = self.initial_prefill_budget if self.initial_prefill_budget is not None else maximum
             if self.prefill_budget_mode not in ("fixed", "adaptive"):

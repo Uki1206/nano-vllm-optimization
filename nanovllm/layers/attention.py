@@ -4,6 +4,7 @@ import triton
 import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+from nanovllm.kernels.paged_attention_decode import paged_attention_decode_triton
 from nanovllm.utils.context import get_context
 
 
@@ -87,6 +88,7 @@ class Attention(nn.Module):
         self.num_kv_heads = num_kv_heads
         # 初始化空 KV Cache，实际 Cache 由外部创建并绑定
         self.k_cache = self.v_cache = torch.tensor([])
+        self.decode_attn_backend = "flash_attn"
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         # 1. 获取本轮推理上下文,包括 Prefill/Decode 状态、slot_mapping、block_tables 等
@@ -109,10 +111,20 @@ class Attention(nn.Module):
                                        max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
                                        softmax_scale=self.scale, causal=True, block_table=context.block_tables)
         # 5. Decode 阶段
-        else:    
+        else:
             # 当前 Token 的 KV 已经在步骤 3 写入 Cache
             # 因此只需提供 Q 和历史 KV Cache 即可计算 Attention
-            o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_table=context.block_tables, 
-                                        softmax_scale=self.scale, causal=True)
+            if self.decode_attn_backend == "triton":
+                o = paged_attention_decode_triton(
+                    q,
+                    k_cache,
+                    v_cache,
+                    block_tables=context.block_tables,
+                    context_lens=context.context_lens,
+                    scale=self.scale,
+                )
+            else:
+                o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
+                                            cache_seqlens=context.context_lens, block_table=context.block_tables,
+                                            softmax_scale=self.scale, causal=True)
         return o
