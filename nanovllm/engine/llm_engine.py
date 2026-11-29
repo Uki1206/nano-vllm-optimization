@@ -47,12 +47,17 @@ class LLMEngine:
 
     def exit(self):
         """
-        结束整个推理引擎
+        结束整个推理引擎（幂等，防止 atexit 重复清理或阻碍多实例显存回收）
         """
+        atexit.unregister(self.exit)
+        if getattr(self, "model_runner", None) is None:
+            return
         self.model_runner.call("exit")
         del self.model_runner
+        self.model_runner = None
         for p in self.ps:
             p.join()  # join:等待这个子进程真正退出
+        self.ps.clear()
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         """
@@ -68,6 +73,10 @@ class LLMEngine:
         """
         ！核心！ 一次推理迭代
         """
+        # Hybrid 分组执行路径：Decode 复用 CUDA Graph + Chunked Prefill 走 Eager
+        if hasattr(self.scheduler, "schedule_hybrid"):
+            return self._step_hybrid()
+
         # 在调度前记录等待状态：本轮完成的 Prefill 会从 waiting 移走
         observe_step = getattr(self.scheduler, "observe_step", None)
         waiting_prefill = bool(self.scheduler.waiting) if observe_step else False
@@ -97,6 +106,43 @@ class LLMEngine:
 
         # 只返回已经完成的请求
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
+        return outputs, num_tokens
+
+    def _step_hybrid(self):
+        """
+        Hybrid 分组执行：同一 Step 内 Decode 优先走 CUDA Graph，Chunked Prefill 走 Eager。
+        """
+        waiting_prefill = bool(self.scheduler.waiting)
+        decode_seqs, prefill_seqs = self.scheduler.schedule_hybrid()
+
+        prefill_tokens = sum(seq.num_scheduled_tokens for seq in prefill_seqs)
+        decode_tokens = len(decode_seqs)
+        self.last_step_stats = {
+            "prefill_tokens": prefill_tokens,
+            "decode_tokens": decode_tokens,
+            "decode_used_graph": bool(
+                decode_seqs and not self.model_runner.enforce_eager and len(decode_seqs) <= 512
+            ),
+        }
+
+        if decode_seqs:
+            previous_counts = [seq.num_completion_tokens for seq in decode_seqs]
+            decode_token_ids = self.model_runner.call("run", decode_seqs, False)
+            self.scheduler.postprocess(decode_seqs, decode_token_ids, False)
+            self.scheduler.observe_step(decode_seqs, previous_counts, perf_counter(), waiting_prefill)
+
+        if prefill_seqs:
+            prefill_token_ids = self.model_runner.call("run", prefill_seqs, True)
+            self.scheduler.postprocess(prefill_seqs, prefill_token_ids, True)
+
+        self.last_step_stats["prefill_budget"] = self.scheduler.last_prefill_budget
+        self.last_step_stats["next_prefill_budget"] = self.scheduler.controller.current_budget
+        self.last_step_stats["ema_itl_ms"] = self.scheduler.controller.ema_itl_ms
+
+        all_seqs = decode_seqs + prefill_seqs
+        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in all_seqs if seq.is_finished]
+        # 纯 Decode 步沿用负数约定，含 Prefill 或混合步返回正的总 Token 数
+        num_tokens = (prefill_tokens + decode_tokens) if prefill_seqs else -decode_tokens
         return outputs, num_tokens
 
 
@@ -137,10 +183,10 @@ class LLMEngine:
             else:
                 decode_throughput = -num_tokens / (perf_counter() - t)
 
-            if self.scheduler_backend in ("mixed", "budgeted"):
+            if self.scheduler_backend in ("mixed", "budgeted", "hybrid"):
                 # 混合批次只有一次共同耗时，不能分别计算 Prefill 和 Decode 吞吐
                 pbar.set_postfix({
-                    "Mixed": f"{int(num_tokens / (perf_counter() - t))}tok/s",
+                    "Mixed": f"{int(abs(num_tokens) / (perf_counter() - t))}tok/s",
                     "P/D tokens": f'{self.last_step_stats["prefill_tokens"]}/{self.last_step_stats["decode_tokens"]}',
                 })
             else:
