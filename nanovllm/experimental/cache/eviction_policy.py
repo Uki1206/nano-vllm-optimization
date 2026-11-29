@@ -72,8 +72,8 @@ class FIFOEvictionPolicy(EvictionPolicy):
     def __init__(self, num_blocks: int):
         super().__init__(num_blocks)
         self._cached: set[int] = set()
-        self._insert_order: dict[int, int] = {}
-        self._heap: list[tuple[int, int]] = []
+        self._insert_order: dict[int, int] = {}     # 记录每个 block_id 最近一次写入有效前缀哈希时的序号（block_id -> order）
+        self._heap: list[tuple[int, int]] = []      # 最小堆，存放 (order, block_id) 元组。堆顶永远是 order 最小（最早写入）的候选块。
         self._clock = 0
 
     @property
@@ -84,6 +84,9 @@ class FIFOEvictionPolicy(EvictionPolicy):
         return block_id in self._unhashed or block_id in self._cached
 
     def on_cache_insert(self, block_id: int) -> None:
+        """
+        当物理块刚填满并计算出新的有效 Prefix Hash 时由外部调用，给它盖上一个递增的“出生时间戳”
+        """
         self._clock += 1
         self._insert_order[block_id] = self._clock
 
