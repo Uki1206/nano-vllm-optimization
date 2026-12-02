@@ -4,6 +4,11 @@ import triton
 import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+from nanovllm.experimental.quantization.kv_cache_int8 import (
+    gather_dequant_kvcache_int8,
+    paged_attention_decode_int8_triton,
+    store_kvcache_int8,
+)
 from nanovllm.kernels.paged_attention_decode import paged_attention_decode_triton
 from nanovllm.utils.context import get_context
 
@@ -88,6 +93,8 @@ class Attention(nn.Module):
         self.num_kv_heads = num_kv_heads
         # 初始化空 KV Cache，实际 Cache 由外部创建并绑定
         self.k_cache = self.v_cache = torch.tensor([])
+        self.k_scale = self.v_scale = None
+        self.kv_cache_dtype = "auto"
         self.decode_attn_backend = "flash_attn"
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
@@ -96,25 +103,56 @@ class Attention(nn.Module):
 
         # 2. 获取当前 Attention 层的 KV Cache
         k_cache, v_cache = self.k_cache, self.v_cache
+        is_int8 = self.kv_cache_dtype == "int8"
 
         # 3. 如果 KV Cache 已初始化，则将本轮计算得到的 K、V 写入 Cache
         if k_cache.numel() and v_cache.numel():
-            store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+            if is_int8:
+                store_kvcache_int8(k, v, k_cache, v_cache, self.k_scale, self.v_scale, context.slot_mapping)
+            else:
+                store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
 
         # 4. Prefill 阶段
         if context.is_prefill:
-            # 如果存在 Block Table，说明需要利用已缓存的前缀 KV.此时改为从 KV Cache 中读取 K、V
-            if context.block_tables is not None:    # prefix cache
-                k, v = k_cache, v_cache
+            block_table_arg = context.block_tables
+            # 如果存在 Block Table，说明需要利用已缓存的前缀 KV 或 Chunked Prefill 历史 KV
+            if context.block_tables is not None:
+                if is_int8:
+                    # 仅按需收集并反量化当前 Prefill 批次的活跃历史 Token，继续复用 Tensor Core FA2
+                    k, v = gather_dequant_kvcache_int8(
+                        k_cache,
+                        v_cache,
+                        self.k_scale,
+                        self.v_scale,
+                        context.block_tables,
+                        context.cu_seqlens_k,
+                        context.max_seqlen_k,
+                        context.total_k,
+                        out_dtype=q.dtype,
+                    )
+                    block_table_arg = None
+                else:
+                    k, v = k_cache, v_cache
             o = flash_attn_varlen_func(q, k, v,
                                        max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
                                        max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
-                                       softmax_scale=self.scale, causal=True, block_table=context.block_tables)
+                                       softmax_scale=self.scale, causal=True, block_table=block_table_arg)
         # 5. Decode 阶段
         else:
             # 当前 Token 的 KV 已经在步骤 3 写入 Cache
             # 因此只需提供 Q 和历史 KV Cache 即可计算 Attention
-            if self.decode_attn_backend == "triton":
+            if is_int8:
+                o = paged_attention_decode_int8_triton(
+                    q,
+                    k_cache,
+                    v_cache,
+                    self.k_scale,
+                    self.v_scale,
+                    block_tables=context.block_tables,
+                    context_lens=context.context_lens,
+                    scale=self.scale,
+                )
+            elif self.decode_attn_backend == "triton":
                 o = paged_attention_decode_triton(
                     q,
                     k_cache,

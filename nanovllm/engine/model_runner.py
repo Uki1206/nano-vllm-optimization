@@ -6,6 +6,7 @@ from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
+from nanovllm.experimental.quantization.kv_scale import kv_bytes_per_token
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
@@ -68,6 +69,8 @@ class ModelRunner:
                 del self.graph_vars
         if hasattr(self, "kv_cache"):
             del self.kv_cache
+        if hasattr(self, "kv_scale"):
+            del self.kv_scale
         if hasattr(self, "model"):
             del self.model
         torch.cuda.synchronize()  # 确保GPU工作结束
@@ -150,29 +153,66 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         # warmup_model后，peak - current 相当于模型运行时额外需要的最大显存
 
-        # 计算每个block占的显存大小
+        # 计算每个block占的显存大小（int8 模式包含每 token 每 kv_head 的 FP16 scale 开销）
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        per_token_bytes = 2 * hf_config.num_hidden_layers * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        per_token_bytes = kv_bytes_per_token(
+            hf_config.num_hidden_layers,
+            num_kv_heads,
+            head_dim,
+            hf_config.dtype.itemsize,
+            config.kv_cache_dtype,
+        )
         block_bytes = per_token_bytes * self.block_size
 
-        # 计算kv block的数量
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - (peak - current)) // block_bytes
+        # 计算kv block的数量（支持可选固定 kv_cache_budget_mb 用于受控容量对比实验）
+        auto_available_bytes = int(total * config.gpu_memory_utilization - used - (peak - current))
+        if config.kv_cache_budget_mb is not None:
+            available_bytes = min(int(config.kv_cache_budget_mb * 1024 * 1024), auto_available_bytes)
+        else:
+            available_bytes = auto_available_bytes
+        config.num_kvcache_blocks = available_bytes // block_bytes
         assert config.num_kvcache_blocks > 0
-        # 真正分配kv cache
-        self.kv_cache = torch.empty(2,
-                                    hf_config.num_hidden_layers, 
-                                    config.num_kvcache_blocks, 
-                                    self.block_size,
-                                    num_kv_heads, 
-                                    head_dim)
 
-        # 把每一层attention的k_cache/v_cache指向这块统一的kv_cache，并绑定 Decode Attention 后端
+        # 真正分配kv cache（及 int8 对应的 FP16 scale 缓冲）
+        if config.kv_cache_dtype == "int8":
+            self.kv_cache = torch.empty(
+                2,
+                hf_config.num_hidden_layers,
+                config.num_kvcache_blocks,
+                self.block_size,
+                num_kv_heads,
+                head_dim,
+                dtype=torch.int8,
+            )
+            self.kv_scale = torch.empty(
+                2,
+                hf_config.num_hidden_layers,
+                config.num_kvcache_blocks,
+                self.block_size,
+                num_kv_heads,
+                dtype=torch.float16,
+            )
+        else:
+            self.kv_cache = torch.empty(
+                2,
+                hf_config.num_hidden_layers,
+                config.num_kvcache_blocks,
+                self.block_size,
+                num_kv_heads,
+                head_dim,
+            )
+            self.kv_scale = None
+
+        # 把每一层attention的k_cache/v_cache指向这块统一的kv_cache，并绑定 Decode Attention / 量化配置
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
+                module.k_scale = self.kv_scale[0, layer_id] if self.kv_scale is not None else None
+                module.v_scale = self.kv_scale[1, layer_id] if self.kv_scale is not None else None
+                module.kv_cache_dtype = config.kv_cache_dtype
                 module.decode_attn_backend = config.decode_attn_backend
                 layer_id += 1
 
@@ -246,12 +286,13 @@ class ModelRunner:
         # 后者 > 前者，表明至少有一个seq存在已经缓存的历史KV
         # slot_mapping 解决新 KV 写到哪里的问题，block_tables 解决历史 KV 从哪里读取的问题
 
+        total_k = cu_seqlen_k[-1]
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         cu_seqlen_q = torch.tensor(cu_seqlen_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlen_k = torch.tensor(cu_seqlen_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlen_q, cu_seqlen_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        set_context(True, cu_seqlen_q, cu_seqlen_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables, total_k=total_k)
         return input_ids, positions
 
 

@@ -15,6 +15,8 @@ class Config:
     scheduler_backend: str = "baseline"
     cache_eviction_policy: str = "baseline"
     decode_attn_backend: str = "flash_attn"
+    kv_cache_dtype: str = "auto"
+    kv_cache_budget_mb: float | None = None
     prefill_budget_mode: str = "adaptive"
     min_prefill_budget: int = 64
     max_prefill_budget: int | None = None
@@ -36,6 +38,10 @@ class Config:
             raise ValueError(f"Unknown cache_eviction_policy: {self.cache_eviction_policy}")
         if self.decode_attn_backend not in ("flash_attn", "triton"):
             raise ValueError(f"Unknown decode_attn_backend: {self.decode_attn_backend}")
+        if self.kv_cache_dtype not in ("auto", "int8"):
+            raise ValueError(f"Unknown kv_cache_dtype: {self.kv_cache_dtype}")
+        if self.kv_cache_budget_mb is not None and (not math.isfinite(self.kv_cache_budget_mb) or self.kv_cache_budget_mb <= 0):
+            raise ValueError("kv_cache_budget_mb must be finite and positive")
         if self.scheduler_backend in ("mixed", "budgeted"):
             if self.tensor_parallel_size != 1 or not self.enforce_eager:
                 raise ValueError("mixed and budgeted schedulers require tensor_parallel_size=1 and enforce_eager=True")
