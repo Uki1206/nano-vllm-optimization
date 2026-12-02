@@ -60,14 +60,14 @@ def paged_attention_decode_kernel(
     num_sub_tiles: tl.constexpr = BLOCK_SIZE // BLOCK_N
     offs_sub = tl.arange(0, BLOCK_N)
 
-    for page_idx in range(0, num_pages):
+    for page_idx in range(0, num_pages):            # 外层循环：遍历该请求占用的所有逻辑页
         phys_block = tl.load(block_tables_ptr + seq_idx * stride_bt_b + page_idx * stride_bt_blk)
         page_token_base = page_idx * BLOCK_SIZE
 
-        for sub_idx in range(0, num_sub_tiles):
+        for sub_idx in range(0, num_sub_tiles):     # 内层循环：如果一个物理页较大（例如 BLOCK_SIZE = 128），一次性加载可能撑爆寄存器/SRAM，因此再切成更小的 BLOCK_N（默认 64）分批处理
             tile_in_page = sub_idx * BLOCK_N + offs_sub
             logical_pos = page_token_base + tile_in_page
-            mask_n = logical_pos < seq_len
+            mask_n = logical_pos < seq_len    # 边界掩码：对于最后一页未填满的部分，mask_n 为 False，加载 K/V 时补 0.0，计算出的注意力分数 qk 设为 -inf（经过 exp 后权重变为 0），确保无效槽位不影响结果。
 
             # 加载 K tile: [BLOCK_N, HEAD_DIM]
             k_ptrs = (

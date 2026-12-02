@@ -83,7 +83,7 @@ class HybridScheduler(Scheduler):
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             remaining -= seq.num_scheduled_tokens
 
-            if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
+            if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:  # 完成prefill
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
