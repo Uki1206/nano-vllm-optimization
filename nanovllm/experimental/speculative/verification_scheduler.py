@@ -1,0 +1,93 @@
+from nanovllm.experimental.speculative.base import DraftProposal
+
+
+class ConfidenceVerificationScheduler:
+    """
+    DSpark 风格置信度 + 负载感知验证截断调度器（Confidence-Scheduled Verification）。
+
+    核心思想：
+    - 传统定长投机在高并发（Compute-bound 逼近）或低接受率场景下，盲目验证长草稿块会
+      浪费大量 Target GPU 算力（Verification Waste）；
+    - 本调度器在每步验证前结合三个信号动态决定每条请求的实际验证长度 k_eff：
+      1) 累积存活概率（Cumulative Survival Probability）：S_j = Π_{i=1..j} c_i，
+         按序列实时截断，仅保留 S_j >= theta(batch_size) 的高价值前缀；
+      2) 并发负载阈值 theta(batch_size)：并发 Batch 越大，单 Token 验证边际成本越高，
+         动态抬高截断阈值（极高并发时可自动退回 k_eff=0，零浪费回退到 CUDA Graph Decode）；
+      3) 滑动窗口 EMA 接受率反馈：当历史接受率持续偏低时自动收紧阈值，抑制低重复负载
+         （如开放域 Chat）下的无效验证开销。
+    """
+
+    def __init__(
+        self,
+        max_spec_tokens: int = 4,
+        mode: str = "confidence",
+        base_threshold: float = 0.45,
+        load_slope: float = 0.06,
+        max_spec_batch_size: int = 8,
+        ema_alpha: float = 0.2,
+    ):
+        if max_spec_tokens < 1:
+            raise ValueError("max_spec_tokens must be >= 1")
+        if mode not in ("fixed", "confidence"):
+            raise ValueError("spec_schedule_mode must be 'fixed' or 'confidence'")
+        self.max_spec_tokens = max_spec_tokens
+        self.mode = mode
+        self.base_threshold = base_threshold
+        self.load_slope = load_slope
+        self.max_spec_batch_size = max_spec_batch_size
+        self.ema_alpha = ema_alpha
+        self.ema_accept_rate: float | None = None
+
+    def effective_threshold(self, active_batch_size: int) -> float:
+        """根据当前并发 Batch Size 与历史接受率计算动态截断阈值 θ。"""
+        # 1. 负载项：并发越大，阈值越高（例如 BS=1 -> base, BS=4 -> base+0.18）
+        theta = self.base_threshold + self.load_slope * max(0, active_batch_size - 1)
+        # 2. 接受率反馈项：历史接受率低于 0.5 时额外抬高阈值，避免低重复对话空转
+        if self.ema_accept_rate is not None and self.ema_accept_rate < 0.5:
+            theta += (0.5 - self.ema_accept_rate) * 0.6
+        return min(0.98, theta)
+
+    def select_verify_length(
+        self,
+        proposal: DraftProposal,
+        active_batch_size: int,
+        hard_limit: int,
+    ) -> int:
+        """为单条请求计算本轮应送入 Target 验证的草稿长度 k_eff。"""
+        raw_k = min(len(proposal.token_ids), self.max_spec_tokens, hard_limit)
+        if raw_k <= 0:
+            return 0
+
+        if self.mode == "fixed":
+            return raw_k
+
+        # 超出最大投机并发度时直接熔断，让引擎回退到高吞吐纯 Decode CUDA Graph
+        if active_batch_size > self.max_spec_batch_size:
+            return 0
+
+        theta = self.effective_threshold(active_batch_size)
+        if not proposal.confidences:
+            return raw_k
+
+        # 计算累积存活概率 S_j = Π_{i=1..j} c_i，保留所有满足 S_j >= theta 的前缀
+        survival = 1.0
+        selected = 0
+        for i in range(raw_k):
+            c_i = max(0.0, min(1.0, proposal.confidences[i]))
+            survival *= c_i
+            if survival >= theta:
+                selected = i + 1
+            else:
+                break
+        return selected
+
+    def observe_batch(self, total_verified: int, total_accepted: int) -> None:
+        if total_verified <= 0:
+            return
+        rate = total_accepted / total_verified
+        if self.ema_accept_rate is None:
+            self.ema_accept_rate = rate
+        else:
+            self.ema_accept_rate = (
+                self.ema_alpha * rate + (1.0 - self.ema_alpha) * self.ema_accept_rate
+            )
