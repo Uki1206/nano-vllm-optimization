@@ -158,6 +158,26 @@ class BlockManager:
         if len(seq) % self.block_size == 1:
             seq.block_table.append(self._allocate_block())
 
+    def allocate_extra_blocks(self, seq: Sequence, num_extra: int) -> int:
+        """投机验证前为草稿 Token 事务预留额外物理块。"""
+        for _ in range(num_extra):
+            seq.block_table.append(self._allocate_block())
+        return num_extra
+
+    def rollback_blocks(self, seq: Sequence, target_num_blocks: int) -> int:
+        """
+        投机验证拒绝后原子回滚尾部多余物理块，恢复 BlockManager 引用计数与空闲池不变量。
+        """
+        freed = 0
+        while len(seq.block_table) > target_num_blocks:
+            block_id = seq.block_table.pop()
+            block = self.blocks[block_id]
+            block.ref_count -= 1
+            if block.ref_count == 0:
+                self._deallocate_block(block_id)
+                freed += 1
+        return freed
+
     def hash_blocks(self, seq:Sequence):
         """
         把这轮刚计算完的（完整）block登记进prefix cache(hash_to_block_id)

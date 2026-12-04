@@ -104,9 +104,9 @@ class ParallelLMHead(VocabParallelEmbedding):
         # 1.获取当前推理上下文
         context = get_context()
 
-        # 2.Prefill阶段，只保留每个请求最后一个Token的Hidden State
-        # 在自回归生成中，我们只需要利用每个请求最后一个 Token 的 Hidden State，预测下一个 Token
-        if context.is_prefill:
+        # 2.Prefill阶段，默认只保留每个请求最后一个Token的Hidden State；
+        #   投机解码并行验证（return_all_logits=True）时保留全部 K+1 个位置用于逐位验证。
+        if context.is_prefill and not context.return_all_logits:
             last_indices = context.cu_seqlens_q[1:] - 1  # 计算每个请求最后一个token的索引
             x = x[last_indices].contiguous()    # x[last_indices]取出x中last_indices对应的行(可以理解为每个请求的最后一个token对应的行)，.contiguous() 用于确保选取后的 Tensor 具有连续的内存布局，方便后续矩阵运算
                                                 # 这样prefill阶段的x就变成了[batch_size,hidden_size]

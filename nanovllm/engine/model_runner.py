@@ -364,6 +364,25 @@ class ModelRunner:
         reset_context() # 清空这一轮Attention Context
         return token_ids
 
+    @torch.inference_mode()
+    def run_verify(self, seqs: list[Sequence]) -> list[torch.Tensor]:
+        """
+        投机解码 Target 并行验证入口：
+        复用变长 Prefill 路径，在单次前向中同时计算每个请求全部 (K_i + 1) 个位置的 Logits。
+        """
+        input_ids, positions = self.prepare_prefill(seqs)
+        get_context().return_all_logits = True
+        all_logits = self.run_model(input_ids, positions, True)
+        reset_context()
+
+        per_seq_logits = []
+        offset = 0
+        for seq in seqs:
+            n = seq.num_scheduled_tokens
+            per_seq_logits.append(all_logits[offset : offset + n])
+            offset += n
+        return per_seq_logits
+
 
     @torch.inference_mode()
     def capture_cudagraph(self):

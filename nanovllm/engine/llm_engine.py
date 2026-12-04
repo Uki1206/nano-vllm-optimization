@@ -10,6 +10,7 @@ from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler_factory import build_scheduler
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.experimental.speculative.spec_runner import SpeculativeDecodeController, build_drafter
 
 
 class LLMEngine:
@@ -40,6 +41,8 @@ class LLMEngine:
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = build_scheduler(config)
         self.scheduler_backend = config.scheduler_backend
+        drafter = build_drafter(config)
+        self.spec_controller = SpeculativeDecodeController(config, drafter) if drafter is not None else None
         self.last_step_stats = None
 
         atexit.register(self.exit) #注册退出逻辑：python程序关闭时自动调用self.exit()
@@ -91,6 +94,15 @@ class LLMEngine:
         # baseline 保留原接口：正数表示 Prefill token 数，负数表示 Decode 请求数
         # mixed 的正数表示本轮总 token 数；区分阶段请使用 last_step_stats
 
+        # 投机解码路径：仅拦截纯 Decode 步（is_prefill=False），无草稿或熔断时无缝回退到 CUDA Graph
+        if not is_prefill and self.spec_controller is not None:
+            emitted = self.spec_controller.step_decode(seqs, self.scheduler, self.model_runner)
+            if emitted is not None:
+                self.last_step_stats["decode_tokens"] = emitted
+                self.last_step_stats["spec_verified"] = True
+                outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
+                return outputs, -emitted
+
         # 所有进程执行一次推理
         token_ids = self.model_runner.call("run", seqs, is_prefill) 
 
@@ -127,8 +139,17 @@ class LLMEngine:
 
         if decode_seqs:
             previous_counts = [seq.num_completion_tokens for seq in decode_seqs]
-            decode_token_ids = self.model_runner.call("run", decode_seqs, False)
-            self.scheduler.postprocess(decode_seqs, decode_token_ids, False)
+            emitted = None
+            if self.spec_controller is not None:
+                emitted = self.spec_controller.step_decode(decode_seqs, self.scheduler, self.model_runner)
+            if emitted is not None:
+                decode_tokens = emitted
+                self.last_step_stats["decode_tokens"] = emitted
+                self.last_step_stats["decode_used_graph"] = False
+                self.last_step_stats["spec_verified"] = True
+            else:
+                decode_token_ids = self.model_runner.call("run", decode_seqs, False)
+                self.scheduler.postprocess(decode_seqs, decode_token_ids, False)
             self.scheduler.observe_step(decode_seqs, previous_counts, perf_counter(), waiting_prefill)
 
         if prefill_seqs:

@@ -17,6 +17,14 @@ class Config:
     decode_attn_backend: str = "flash_attn"
     kv_cache_dtype: str = "auto"
     kv_cache_budget_mb: float | None = None
+    speculative_method: str | None = None
+    num_speculative_tokens: int = 4
+    spec_ngram_min: int = 2
+    spec_ngram_max: int = 4
+    spec_schedule_mode: str = "confidence"
+    spec_confidence_threshold: float = 0.45
+    spec_load_slope: float = 0.06
+    spec_max_batch_size: int = 8
     prefill_budget_mode: str = "adaptive"
     min_prefill_budget: int = 64
     max_prefill_budget: int | None = None
@@ -42,6 +50,15 @@ class Config:
             raise ValueError(f"Unknown kv_cache_dtype: {self.kv_cache_dtype}")
         if self.kv_cache_budget_mb is not None and (not math.isfinite(self.kv_cache_budget_mb) or self.kv_cache_budget_mb <= 0):
             raise ValueError("kv_cache_budget_mb must be finite and positive")
+        if self.speculative_method is not None:
+            if self.speculative_method not in ("ngram",):
+                raise ValueError(f"Unknown speculative_method: {self.speculative_method}")
+            if self.tensor_parallel_size != 1:
+                raise ValueError("speculative decoding currently requires tensor_parallel_size=1")
+            if self.num_speculative_tokens < 1:
+                raise ValueError("num_speculative_tokens must be >= 1")
+            if self.spec_schedule_mode not in ("fixed", "confidence"):
+                raise ValueError("spec_schedule_mode must be fixed or confidence")
         if self.scheduler_backend in ("mixed", "budgeted"):
             if self.tensor_parallel_size != 1 or not self.enforce_eager:
                 raise ValueError("mixed and budgeted schedulers require tensor_parallel_size=1 and enforce_eager=True")
