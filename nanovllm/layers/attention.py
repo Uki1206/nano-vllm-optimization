@@ -112,10 +112,11 @@ class Attention(nn.Module):
             else:
                 store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
 
-        # 4. Prefill 阶段
+        # 一次hybrid调度（调度层）会分出prefill_seqs和decode_seqs两组串行执行（算子层）
+        # 4. Prefill组：变长路径：Prefill / Chunked Prefill / 旧 mixed
         if context.is_prefill:
             block_table_arg = context.block_tables
-            # 如果存在 Block Table，说明需要利用已缓存的前缀 KV 或 Chunked Prefill 历史 KV
+            # 如果存在 Block Table，说明命中 Prefix Cache 或有历史 Chunk  否则就是纯新鲜 Prefill，无历史缓存
             if context.block_tables is not None:
                 if is_int8:
                     # 仅按需收集并反量化当前 Prefill 批次的活跃历史 Token，继续复用 Tensor Core FA2
@@ -131,13 +132,13 @@ class Attention(nn.Module):
                         out_dtype=q.dtype,
                     )
                     block_table_arg = None
-                else:
+                else:   
                     k, v = k_cache, v_cache
             o = flash_attn_varlen_func(q, k, v,
                                        max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
                                        max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
                                        softmax_scale=self.scale, causal=True, block_table=block_table_arg)
-        # 5. Decode 阶段
+        # 5. Decode 组：定长 q_len=1 Decode 路径，支持 CUDA Graph Replay
         else:
             # 当前 Token 的 KV 已经在步骤 3 写入 Cache
             # 因此只需提供 Q 和历史 KV Cache 即可计算 Attention

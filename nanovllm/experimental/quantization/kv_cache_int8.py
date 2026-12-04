@@ -53,7 +53,7 @@ def store_kvcache_int8_kernel(
     v_round = tl.where(v_scaled >= 0.0, tl.floor(v_scaled + 0.5), tl.ceil(v_scaled - 0.5))
     v_q = tl.minimum(tl.maximum(v_round, -127.0), 127.0).to(tl.int8)
 
-    # 写入全局连续物理 Slot：k_cache 扁平视图为 [total_slots, H_KV, HEAD_DIM]
+    # 写入全局连续物理 Slot：k_cache 扁平视图为 [total_slots, H_KV, HEAD_DIM]，total_slots = num_blocks * block_size
     cache_base = (slot * H_KV + kv_head) * HEAD_DIM + offs_d
     tl.store(k_cache_ptr + cache_base, k_q)
     tl.store(v_cache_ptr + cache_base, v_q)
@@ -151,21 +151,21 @@ def paged_attention_decode_int8_kernel(
     offs_sub = tl.arange(0, BLOCK_N)
 
     for page_idx in range(0, num_pages):
-        phys_block = tl.load(block_tables_ptr + seq_idx * stride_bt_b + page_idx * stride_bt_blk)
-        page_token_base = page_idx * BLOCK_SIZE
+        phys_block = tl.load(block_tables_ptr + seq_idx * stride_bt_b + page_idx * stride_bt_blk)   # 根据当前序列号 seq_idx 和逻辑页号 page_idx 查页表，拿到实际的物理块编号。
+        page_token_base = page_idx * BLOCK_SIZE    # 记录当前逻辑页的第 0 个 Token 在整条序列中的全局位置，供内层循环判断是否越过 seq_len
 
         for sub_idx in range(0, num_sub_tiles):
-            tile_in_page = sub_idx * BLOCK_N + offs_sub
-            logical_pos = page_token_base + tile_in_page
+            tile_in_page = sub_idx * BLOCK_N + offs_sub #（页内相对偏移）：用于计算物理显存地址。因为同一页内的 Token 在物理显存中是连续存放的，只需用 phys_block 加上 tile_in_page 就能精确定位
+            logical_pos = page_token_base + tile_in_page#（序列全局位置，范围 0 .. num_pages * BLOCK_SIZE - 1）：只用于和 seq_len 比较，生成布尔掩码 mask_n，拦住最后一页末尾的无效空槽。
             mask_n = logical_pos < seq_len
 
             # 1. 读取 INT8 K Tile 与 FP16 K Scale，并在寄存器中融合反量化
             k_ptrs = (
                 k_cache_ptr
                 + phys_block * stride_kb
-                + tile_in_page[:, None] * stride_kt
+                + tile_in_page[:, None] * stride_kt # tile_in_page[:, None]： [BLOCK_N, 1]
                 + kv_head * stride_kh
-                + offs_d[None, :] * stride_kd
+                + offs_d[None, :] * stride_kd   # offs_d[None, :]： [1, head_dim]，广播相加变为[BLOCK_N, HEAD_DIM]二维矩阵
             )
             ks_ptrs = (
                 k_scale_ptr
@@ -173,6 +173,7 @@ def paged_attention_decode_int8_kernel(
                 + tile_in_page * stride_kst
                 + kv_head * stride_ksh
             )
+                # 读到寄存器，在寄存器内反量化到fp32 计算tile
             k_i8 = tl.load(k_ptrs, mask=mask_n[:, None], other=0)
             k_s = tl.load(ks_ptrs, mask=mask_n, other=0.0).to(tl.float32)
             k_tile = k_i8.to(tl.float32) * k_s[:, None]
@@ -290,7 +291,7 @@ def gather_dequant_kvcache_int8_kernel(
     """
     seq_idx = tl.program_id(0)
     tok_in_seq = tl.program_id(1)
-    kv_head = tl.program_id(2)
+    kv_head = tl.program_id(2)          # grid = (B, max_seq_len, H_kv)，每个线程块只处理单个序列的单个 Token 的单个 KV Head（共 HEAD_DIM 个元素）
 
     seq_start = tl.load(cu_seqlens_k_ptr + seq_idx)
     seq_end = tl.load(cu_seqlens_k_ptr + seq_idx + 1)

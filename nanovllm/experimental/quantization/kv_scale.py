@@ -32,7 +32,13 @@ def dequantize_kv_int8_ref(q: torch.Tensor, scale: torch.Tensor, out_dtype: torc
 
 
 def compute_kv_quant_error(ref: torch.Tensor, approx: torch.Tensor) -> dict[str, float]:
-    """计算量化/反量化重建误差指标（Max Abs / Mean Abs / SQNR dB / Cosine）。"""
+    """
+    计算量化/反量化重建误差指标（Max Abs / Mean Abs / SQNR dB / Cosine）。
+    
+    Args:
+        ref: 原始张量
+        approx: 量化再反量化后的重建张量
+    """
     ref_f = ref.float()
     approx_f = approx.float()
     diff = (ref_f - approx_f).abs()
