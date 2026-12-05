@@ -25,26 +25,36 @@ class ConfidenceVerificationScheduler:
         load_slope: float = 0.06,
         max_spec_batch_size: int = 8,
         ema_alpha: float = 0.2,
+        confidence_mode: str = "cumprod",
+        ema_penalty_weight: float = 0.6,
     ):
         if max_spec_tokens < 1:
             raise ValueError("max_spec_tokens must be >= 1")
         if mode not in ("fixed", "confidence"):
             raise ValueError("spec_schedule_mode must be 'fixed' or 'confidence'")
+        if confidence_mode not in ("cumprod", "per_pos"):
+            raise ValueError("confidence_mode must be 'cumprod' or 'per_pos'")
         self.max_spec_tokens = max_spec_tokens
         self.mode = mode
         self.base_threshold = base_threshold
         self.load_slope = load_slope
         self.max_spec_batch_size = max_spec_batch_size
         self.ema_alpha = ema_alpha
+        self.confidence_mode = confidence_mode
+        self.ema_penalty_weight = ema_penalty_weight
         self.ema_accept_rate: float | None = None
+
+    def should_skip_batch(self, active_batch_size: int) -> bool:
+        """高并发硬熔断快速前置检查：触发时直接跳过 Drafter 前向，零开销回退至 CUDA Graph。"""
+        return self.mode == "confidence" and active_batch_size > self.max_spec_batch_size
 
     def effective_threshold(self, active_batch_size: int) -> float:
         """根据当前并发 Batch Size 与历史接受率计算动态截断阈值 θ。"""
         # 1. 负载项：并发越大，阈值越高（例如 BS=1 -> base, BS=4 -> base+0.18）
         theta = self.base_threshold + self.load_slope * max(0, active_batch_size - 1)
         # 2. 接受率反馈项：历史接受率低于 0.5 时额外抬高阈值，避免低重复对话空转
-        if self.ema_accept_rate is not None and self.ema_accept_rate < 0.5:
-            theta += (0.5 - self.ema_accept_rate) * 0.6
+        if self.ema_accept_rate is not None and self.ema_accept_rate < 0.5 and self.ema_penalty_weight > 0.0:
+            theta += (0.5 - self.ema_accept_rate) * self.ema_penalty_weight
         return min(0.98, theta)
 
     def select_verify_length(
@@ -73,13 +83,16 @@ class ConfidenceVerificationScheduler:
         if not proposal.confidences:
             return raw_k
 
-        # 5.按累积存活概率逐位截断：计算累积存活概率 S_j = Π_{i=1..j} c_i，保留所有满足 S_j >= theta 的前缀
+        # 5. 按置信度策略逐位截断：
+        #    - cumprod: 累积存活概率 S_j = Π_{i=1..j} c_i >= theta
+        #    - per_pos: DeepSpec 原版逐位置边际置信度 c_j >= theta
         survival = 1.0
         selected = 0
         for i in range(raw_k):
             c_i = max(0.0, min(1.0, proposal.confidences[i]))
+            score = c_i if self.confidence_mode == "per_pos" else (survival * c_i)
             survival *= c_i
-            if survival >= theta:
+            if score >= theta:
                 selected = i + 1
             else:
                 break

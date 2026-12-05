@@ -38,11 +38,43 @@ class DraftProposal:
 
 
 class BaseDrafter(ABC):
-    """可插拔投机草稿器抽象基类。"""
+    """可插拔投机草稿器抽象基类（统一覆盖无状态 N-gram 与有状态 DSpark 等草稿模型）。"""
+
+    target_layer_ids: tuple[int, ...] | None = None
 
     @abstractmethod
     def propose(self, seq: Sequence, max_k: int) -> DraftProposal:
         raise NotImplementedError
+
+    def on_prefill_complete(
+        self,
+        seq: Sequence,
+        target_hidden: torch.Tensor,
+        start_offset: int,
+        block_manager=None,
+    ) -> None:
+        return None
+
+    def on_verify_complete(
+        self,
+        seq: Sequence,
+        target_hidden: torch.Tensor,
+        num_accepted: int,
+    ) -> None:
+        return None
+
+    def on_decode_step(
+        self,
+        seq: Sequence,
+        target_hidden: torch.Tensor,
+    ) -> None:
+        return None
+
+    def on_seq_finished(self, seq_id: int) -> None:
+        return None
+
+    def clear_all_states(self) -> None:
+        return None
 
 
 @dataclass

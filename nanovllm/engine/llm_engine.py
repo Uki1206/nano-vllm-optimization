@@ -36,12 +36,17 @@ class LLMEngine:
             self.ps.append(process)
             self.events.append(event)
 
+        # 若启用有状态特征草稿器（如 DSpark），先加载草稿权重并注册 Target 捕获层，
+        # 使 ModelRunner.allocate_kv_cache() 自动计入草稿模型显存，且 CUDA Graph 支持同步捕获。
+        drafter = build_drafter(config)
+        if drafter is not None and drafter.target_layer_ids is not None:
+            config.spec_capture_layers = tuple(drafter.target_layer_ids)
+
         self.model_runner = ModelRunner(config, 0, self.events) # 创建rank0 ModelRunner
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = build_scheduler(config)
         self.scheduler_backend = config.scheduler_backend
-        drafter = build_drafter(config)
         self.spec_controller = SpeculativeDecodeController(config, drafter) if drafter is not None else None
         self.last_step_stats = None
 
@@ -53,6 +58,10 @@ class LLMEngine:
         结束整个推理引擎（幂等，防止 atexit 重复清理或阻碍多实例显存回收）
         """
         atexit.unregister(self.exit)
+        if getattr(self, "spec_controller", None) is not None:
+            self.spec_controller.cleanup()
+            del self.spec_controller
+            self.spec_controller = None
         if getattr(self, "model_runner", None) is None:
             return
         self.model_runner.call("exit")
@@ -103,11 +112,32 @@ class LLMEngine:
                 outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
                 return outputs, -emitted
 
+        start_offsets = (
+            [seq.num_cached_tokens for seq in seqs]
+            if (is_prefill and self.spec_controller is not None)
+            else None
+        )
+
         # 所有进程执行一次推理
-        token_ids = self.model_runner.call("run", seqs, is_prefill) 
+        token_ids = self.model_runner.call("run", seqs, is_prefill)
 
         # 更新请求状态，判断是否结束
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
+
+        # 同步有状态草稿器（如 DSpark）上下文：覆盖 Prefill 与熔断回退 Decode 两条路径
+        if self.spec_controller is not None:
+            if is_prefill:
+                self.spec_controller.on_prefill_step(
+                    seqs,
+                    self.model_runner.last_captured_hidden,
+                    start_offsets,
+                    self.scheduler.block_manager,
+                )
+            else:
+                self.spec_controller.on_fallback_decode_step(
+                    seqs,
+                    self.model_runner.last_captured_hidden,
+                )
 
         if observe_step:
             # Token 已经可供引擎处理，记录真实相邻输出间隔；采样结果已同步到 CPU
@@ -150,11 +180,28 @@ class LLMEngine:
             else:
                 decode_token_ids = self.model_runner.call("run", decode_seqs, False)
                 self.scheduler.postprocess(decode_seqs, decode_token_ids, False)
+                if self.spec_controller is not None:
+                    self.spec_controller.on_fallback_decode_step(
+                        decode_seqs,
+                        self.model_runner.last_captured_hidden,
+                    )
             self.scheduler.observe_step(decode_seqs, previous_counts, perf_counter(), waiting_prefill)
 
         if prefill_seqs:
+            prefill_start_offsets = (
+                [seq.num_cached_tokens for seq in prefill_seqs]
+                if self.spec_controller is not None
+                else None
+            )
             prefill_token_ids = self.model_runner.call("run", prefill_seqs, True)
             self.scheduler.postprocess(prefill_seqs, prefill_token_ids, True)
+            if self.spec_controller is not None:
+                self.spec_controller.on_prefill_step(
+                    prefill_seqs,
+                    self.model_runner.last_captured_hidden,
+                    prefill_start_offsets,
+                    self.scheduler.block_manager,
+                )
 
         self.last_step_stats["prefill_budget"] = self.scheduler.last_prefill_budget
         self.last_step_stats["next_prefill_budget"] = self.scheduler.controller.current_budget

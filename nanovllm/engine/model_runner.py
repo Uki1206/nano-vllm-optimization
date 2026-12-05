@@ -25,6 +25,10 @@ class ModelRunner:
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
+        self.capture_layers = (
+            tuple(config.spec_capture_layers) if config.spec_capture_layers else None
+        )
+        self.last_captured_hidden: list[torch.Tensor] | None = None
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size = self.world_size, rank = rank)
         
@@ -71,6 +75,8 @@ class ModelRunner:
             del self.kv_cache
         if hasattr(self, "kv_scale"):
             del self.kv_scale
+        if hasattr(self, "last_captured_hidden"):
+            self.last_captured_hidden = None
         if hasattr(self, "model"):
             del self.model
         torch.cuda.synchronize()  # 确保GPU工作结束
@@ -135,7 +141,7 @@ class ModelRunner:
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
-        self.run(seqs, True)
+        self.run(seqs, True, capture_hidden=False)
         torch.cuda.empty_cache()
 
 
@@ -327,12 +333,24 @@ class ModelRunner:
 
 
     @torch.inference_mode()  #推理模式，禁用梯度计算
-    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
+    def run_model(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        is_prefill: bool,
+        capture_hidden: bool = False,
+    ):
         """
         真正执行transformer，有普通pytorch和CUDA Graph两条执行路径
         """
+        need_capture = capture_hidden and self.capture_layers is not None
         # 1.普通pytorch执行，条件:prefill阶段 / enforce_eager参数为True / Decode 阶段的 Batch Size 超过 512
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
+            if need_capture:
+                hidden, captured = self.model(
+                    input_ids, positions, capture_layers=self.capture_layers
+                )
+                return self.model.compute_logits(hidden), captured
             return self.model.compute_logits(self.model(input_ids, positions))
         # 2.CUDA Graph执行，条件：Decode阶段 且 enforce_eager=False 且 Decode 阶段的 Batch Size <= 512
         else:
@@ -349,16 +367,36 @@ class ModelRunner:
             graph_vars["block_tables"].fill_(-1)
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             graph.replay()
-            return self.model.compute_logits(graph_vars["outputs"][:bs])
+            logits = self.model.compute_logits(graph_vars["outputs"][:bs])
+            if need_capture:
+                return logits, graph_vars["captured_hidden"][:bs].clone()
+            return logits
 
 
-    def run(self, seqs:list[Sequence], is_prefill:bool) -> list[int]:
+    def run(self, seqs:list[Sequence], is_prefill:bool, capture_hidden: bool = True) -> list[int]:
         """
         ModelRunner的核心执行入口，把之前的方法串起来
         """
+        need_capture = capture_hidden and self.capture_layers is not None
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
+        out = self.run_model(input_ids, positions, is_prefill, capture_hidden=need_capture)
+        if need_capture:
+            logits, captured = out
+            per_seq_hidden: list[torch.Tensor] = []
+            if is_prefill:
+                offset = 0
+                for seq in seqs:
+                    n = seq.num_scheduled_tokens
+                    per_seq_hidden.append(captured[offset : offset + n])
+                    offset += n
+            else:
+                for i in range(len(seqs)):
+                    per_seq_hidden.append(captured[i : i + 1])
+            self.last_captured_hidden = per_seq_hidden
+        else:
+            logits = out
+            self.last_captured_hidden = None
         # 从logits采样得到新token
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
         reset_context() # 清空这一轮Attention Context
@@ -368,19 +406,30 @@ class ModelRunner:
     def run_verify(self, seqs: list[Sequence]) -> list[torch.Tensor]:
         """
         投机解码 Target 并行验证入口：
-        复用变长 Prefill 路径，在单次前向中同时计算每个请求全部 (K_i + 1) 个位置的 Logits。
+        复用变长 Prefill 路径，在单次前向中同时计算每个请求全部 (K_i + 1) 个位置的 Logits；
+        当启用 DSpark 时同步捕获各请求全部验证位置的 Target 中间层隐藏状态。
         """
+        need_capture = self.capture_layers is not None
         input_ids, positions = self.prepare_prefill(seqs)
         get_context().return_all_logits = True
-        all_logits = self.run_model(input_ids, positions, True)
+        out = self.run_model(input_ids, positions, True, capture_hidden=need_capture)
         reset_context()
 
+        if need_capture:
+            all_logits, captured = out
+        else:
+            all_logits, captured = out, None
+
         per_seq_logits = []
+        per_seq_hidden = [] if captured is not None else None
         offset = 0
         for seq in seqs:
             n = seq.num_scheduled_tokens
             per_seq_logits.append(all_logits[offset : offset + n])
+            if per_seq_hidden is not None:
+                per_seq_hidden.append(captured[offset : offset + n])
             offset += n
+        self.last_captured_hidden = per_seq_hidden
         return per_seq_logits
 
 
@@ -400,6 +449,11 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)                   #每个请求的上下文长度
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)   #每个请求的逻辑 Block 到物理 Block 的映射
         outputs = torch.zeros(max_bs, hf_config.hidden_size)                    #保存模型输出的 Hidden States
+        captured_hidden = (
+            torch.zeros(max_bs, len(self.capture_layers) * hf_config.hidden_size)
+            if self.capture_layers is not None
+            else None
+        )
         self.graph_bs = sorted(
             {bs for bs in [1, 2, 4, 8] if bs <= max_bs}
             | set(range(16, max_bs + 1, 16))
@@ -413,9 +467,18 @@ class ModelRunner:
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
             set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
-            with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
+            if captured_hidden is not None:
+                outputs[:bs], captured_hidden[:bs] = self.model(
+                    input_ids[:bs], positions[:bs], capture_layers=self.capture_layers
+                )    # warmup
+                with torch.cuda.graph(graph, self.graph_pool):
+                    outputs[:bs], captured_hidden[:bs] = self.model(
+                        input_ids[:bs], positions[:bs], capture_layers=self.capture_layers
+                    )    # capture
+            else:
+                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
+                with torch.cuda.graph(graph, self.graph_pool):
+                    outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()
             self.graphs[bs] = graph
@@ -431,4 +494,6 @@ class ModelRunner:
             block_tables=block_tables,
             outputs=outputs,
         )
+        if captured_hidden is not None:
+            self.graph_vars["captured_hidden"] = captured_hidden
 

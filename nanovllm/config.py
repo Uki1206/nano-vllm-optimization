@@ -18,13 +18,17 @@ class Config:
     kv_cache_dtype: str = "auto"
     kv_cache_budget_mb: float | None = None
     speculative_method: str | None = None
+    spec_draft_model: str | None = None
     num_speculative_tokens: int = 4
     spec_ngram_min: int = 2
     spec_ngram_max: int = 4
     spec_schedule_mode: str = "confidence"
+    spec_confidence_mode: str = "cumprod"
     spec_confidence_threshold: float = 0.45
     spec_load_slope: float = 0.06
+    spec_ema_penalty: float = 0.6
     spec_max_batch_size: int = 8
+    spec_capture_layers: tuple[int, ...] | None = None
     prefill_budget_mode: str = "adaptive"
     min_prefill_budget: int = 64
     max_prefill_budget: int | None = None
@@ -51,14 +55,18 @@ class Config:
         if self.kv_cache_budget_mb is not None and (not math.isfinite(self.kv_cache_budget_mb) or self.kv_cache_budget_mb <= 0):
             raise ValueError("kv_cache_budget_mb must be finite and positive")
         if self.speculative_method is not None:
-            if self.speculative_method not in ("ngram",):
+            if self.speculative_method not in ("ngram", "dspark"):
                 raise ValueError(f"Unknown speculative_method: {self.speculative_method}")
+            if self.speculative_method == "dspark" and not self.spec_draft_model:
+                raise ValueError("spec_draft_model must be provided when speculative_method='dspark'")
             if self.tensor_parallel_size != 1:
                 raise ValueError("speculative decoding currently requires tensor_parallel_size=1")
             if self.num_speculative_tokens < 1:
                 raise ValueError("num_speculative_tokens must be >= 1")
             if self.spec_schedule_mode not in ("fixed", "confidence"):
                 raise ValueError("spec_schedule_mode must be fixed or confidence")
+            if self.spec_confidence_mode not in ("cumprod", "per_pos"):
+                raise ValueError("spec_confidence_mode must be cumprod or per_pos")
         if self.scheduler_backend in ("mixed", "budgeted"):
             if self.tensor_parallel_size != 1 or not self.enforce_eager:
                 raise ValueError("mixed and budgeted schedulers require tensor_parallel_size=1 and enforce_eager=True")

@@ -290,7 +290,12 @@ class Qwen3Model(nn.Module):
         # 将最后一层的主分支和 residual 融合并进行归一化
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        capture_layers: tuple[int, ...] | list[int] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         input_ids:
             输入 Token ID，通常为 [T]。
@@ -298,19 +303,35 @@ class Qwen3Model(nn.Module):
         positions:
             对应 Token 的位置索引，通常为 [T]。
 
-        返回：
-            最终隐藏状态，通常为 [T, hidden_size]。
+        capture_layers:
+            可选的 Target 中间层索引列表（用于 DSpark 等特征驱动草稿模型）；
+            -1 表示 embed_tokens 输出，i >= 0 表示第 i 层 DecoderLayer 残差融合后的完整输出
+            （等价于 HuggingFace Qwen3Model.hidden_states[i + 1]）。
+            为 None 时保持零开销原路径。
         """
         # 1. Token ID -> Token Embedding
         hidden_states = self.embed_tokens(input_ids)
         residual = None
-        # 2. 依次执行所有 Decoder Layer
-        for layer in self.layers:
+        if capture_layers is None:
+            # 2. 依次执行所有 Decoder Layer（零额外分支与张量分配）
+            for layer in self.layers:
+                hidden_states, residual = layer(positions, hidden_states, residual)
+            # 3. 最后一层结束后，执行最终 RMSNorm。
+            hidden_states, _ = self.norm(hidden_states, residual)
+            return hidden_states
+
+        capture_set = set(capture_layers)
+        captured: dict[int, torch.Tensor] = {}
+        if -1 in capture_set:
+            captured[-1] = hidden_states
+        for layer_idx, layer in enumerate(self.layers):
             hidden_states, residual = layer(positions, hidden_states, residual)
-        # 3. 最后一层结束后，执行最终 RMSNorm。
-        # 将最后一层的 MLP 输出与 residual 融合
+            if layer_idx in capture_set:
+                # 融合延迟残差得到该 DecoderLayer 的真实 post-MLP 输出，与 HF hidden_states[layer_idx + 1] 严格一致
+                captured[layer_idx] = hidden_states + residual
         hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
+        concat_hidden = torch.cat([captured[lid] for lid in capture_layers], dim=-1)
+        return hidden_states, concat_hidden
 
 
 class Qwen3ForCausalLM(nn.Module):
@@ -357,10 +378,15 @@ class Qwen3ForCausalLM(nn.Module):
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, ) -> torch.Tensor:
-        # 执行 Transformer 主干，返回最终隐藏状态。
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        capture_layers: tuple[int, ...] | list[int] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        # 执行 Transformer 主干，返回最终隐藏状态（及可选的多层拼接隐藏状态）。
         # 注意：这里没有执行 LM Head，因此返回的不是 logits
-        return self.model(input_ids, positions)
+        return self.model(input_ids, positions, capture_layers=capture_layers)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # 将最终隐藏状态投影到词表维度，得到 logits。
