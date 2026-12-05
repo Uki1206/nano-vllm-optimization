@@ -53,16 +53,17 @@ class SpeculativeDecodeController:
         active_bs = len(decode_seqs)
         available_free = len(block_manager.free_block_ids)
 
-        plans: list[tuple[Sequence, int, DraftProposal, int]] = []
+        plans: list[tuple[Sequence, int, DraftProposal, int]] = []  # 预演执行计划清单:[请求对象， 草稿器原始提议的长度（截断前）， 经过置信度截断 + 显存防 OOM 收缩后的最终草稿，  容纳这些草稿需要额外申请的物理 KV 显存块数 ]
         any_draft = False
 
         # 1. 逐请求提案 + DSpark 置信度/负载截断 + 显存容量约束检查
         for seq in decode_seqs:
-            # 留出 1 个 bonus token 空间，保证接受全部 K + 1 个也不超过 max_tokens / max_model_len
-            rem_gen = seq.max_tokens - seq.num_completion_tokens - 1
-            rem_ctx = self.config.max_model_len - seq.num_tokens
+            # 计算硬限制：保证接受全部 K + 1 个也不超过 max_tokens / max_model_len
+            rem_gen = seq.max_tokens - seq.num_completion_tokens - 1    # 剩余生成额度，留出 1 个 bonus token 空间
+            rem_ctx = self.config.max_model_len - seq.num_tokens        # 上下文长度上限
             hard_limit = max(0, min(self.max_spec_tokens, rem_gen, rem_ctx))
 
+            # 先调 drafter.propose() 拿原始草稿，再交由 verification_scheduler.select_verify_length() 根据并发度和置信度算出 k_eff
             raw_prop = self.drafter.propose(seq, hard_limit) if hard_limit > 0 else DraftProposal()
             raw_k = len(raw_prop.token_ids)
             k_eff = self.verification_scheduler.select_verify_length(raw_prop, active_bs, hard_limit)
@@ -80,7 +81,7 @@ class SpeculativeDecodeController:
             else:
                 extra_blocks = 0
 
-            available_free -= extra_blocks
+            available_free -= extra_blocks  # 批次内预扣：available_free -= extra_blocks，防止 Batch 里靠前的请求把空闲显存超额许诺给靠后的请求。
             prop = raw_prop.truncate(k_eff)
             if k_eff > 0:
                 any_draft = True
@@ -141,7 +142,7 @@ class SpeculativeDecodeController:
             seq.num_cached_tokens = valid_cached_len
             seq.num_scheduled_tokens = 0
 
-            # 5.4 检查被接受的草稿 Token 中是否提前出现 EOS
+            # 5.4 检查被接受的草稿 Token 中是否提前出现 EOS，如果接受的草稿中途就出现了结束符，立刻截断 EOS 之后的多余 Token，释放全部 KV 块并结束请求（此时连 bonus_token 也不再追加）
             finished_early = False
             emitted_count = m + 1
             if not seq.ignore_eos and scheduler.eos != -1:
@@ -158,7 +159,7 @@ class SpeculativeDecodeController:
                         finished_early = True
                         break
 
-            # 5.5 若未提前 EOS，追加 1 个 bonus_token（恢复与普通 Decode 完全一致的不变量）
+            # 5.5 未提前结束时，把修正/奖励词追加到末尾，并检查是否命中 EOS 或达到 max_tokens
             if not finished_early:
                 seq.append_token(res.bonus_token)
                 if (

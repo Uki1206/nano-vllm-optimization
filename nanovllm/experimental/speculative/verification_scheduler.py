@@ -54,22 +54,26 @@ class ConfidenceVerificationScheduler:
         hard_limit: int,
     ) -> int:
         """为单条请求计算本轮应送入 Target 验证的草稿长度 k_eff。"""
+        
+        # 1.计算硬上限 raw_k
         raw_k = min(len(proposal.token_ids), self.max_spec_tokens, hard_limit)
         if raw_k <= 0:
             return 0
 
+        # 2.固定模式直通，退化为传统的定长投机解码
         if self.mode == "fixed":
             return raw_k
 
-        # 超出最大投机并发度时直接熔断，让引擎回退到高吞吐纯 Decode CUDA Graph
+        # 3.高并发硬熔断：超出最大投机并发度时直接熔断，让引擎回退到高吞吐纯 Decode CUDA Graph
         if active_batch_size > self.max_spec_batch_size:
             return 0
 
+        # 4.计算动态阈值与兜底，如果草稿器没有提供 confidences（空列表），无法做置信度截断，直接兜底返回 raw_k
         theta = self.effective_threshold(active_batch_size)
         if not proposal.confidences:
             return raw_k
 
-        # 计算累积存活概率 S_j = Π_{i=1..j} c_i，保留所有满足 S_j >= theta 的前缀
+        # 5.按累积存活概率逐位截断：计算累积存活概率 S_j = Π_{i=1..j} c_i，保留所有满足 S_j >= theta 的前缀
         survival = 1.0
         selected = 0
         for i in range(raw_k):
@@ -82,12 +86,17 @@ class ConfidenceVerificationScheduler:
         return selected
 
     def observe_batch(self, total_verified: int, total_accepted: int) -> None:
-        if total_verified <= 0:
+        """
+        在整个 Batch 完成一轮投机验证后调用，用来更新调度器内部的 self.ema_accept_rate，供下一轮的 effective_threshold() 使用
+        """
+        if total_verified <= 0: # 过滤空验证步
             return
+        
+        # 计算本轮真实接受率
         rate = total_accepted / total_verified
-        if self.ema_accept_rate is None:
+        if self.ema_accept_rate is None:    # 首轮冷启动
             self.ema_accept_rate = rate
         else:
             self.ema_accept_rate = (
-                self.ema_alpha * rate + (1.0 - self.ema_alpha) * self.ema_accept_rate
+                self.ema_alpha * rate + (1.0 - self.ema_alpha) * self.ema_accept_rate   # 后续平滑更新,例如新的一轮只占 20% 权重，历史惯性占 80%
             )

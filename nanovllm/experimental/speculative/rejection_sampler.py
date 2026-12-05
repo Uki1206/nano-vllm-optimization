@@ -78,21 +78,21 @@ def verify_draft_tokens(
             q_row = None
             accept_prob = min(1.0, p_d)
 
-        u = torch.rand((), device=device, generator=generator).item()
+        u = torch.rand((), device=device, generator=generator).item()   # 生成一个 (0, 1) 均匀随机数 u 掷骰子：命中（u < accept_prob）就收下这个草稿，继续验证下一位。
         if u < accept_prob:
             accepted.append(d_tok)
             continue
 
         # 拒绝：从修正残差分布 p'(x) = norm(max(0, p(x) - q(x))) 采样 bonus token
         if q_row is not None:
-            residual = torch.clamp(p_row - q_row, min=0.0)
+            residual = torch.clamp(p_row - q_row, min=0.0)  # 目标模型和草稿模型的词表ID必须 一一对应
         else:
             residual = p_row.clone()
             residual[d_tok] = 0.0
 
         res_sum = residual.sum().item()
         if res_sum > 1e-12:
-            residual = residual / res_sum
+            residual = residual / res_sum       # 新残差归一化
         else:
             # 极端数值退化保护：回退到原始 p_row
             residual = p_row

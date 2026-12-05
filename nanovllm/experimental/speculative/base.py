@@ -23,6 +23,9 @@ class DraftProposal:
     confidences: list[float] = field(default_factory=list)
 
     def truncate(self, k: int) -> "DraftProposal":
+        """
+        用于在验证前将草稿截断到长度 k
+        """
         if k <= 0:
             return DraftProposal()
         if k >= len(self.token_ids):
@@ -46,16 +49,18 @@ class BaseDrafter(ABC):
 class SpeculativeMetrics:
     """投机解码运行时指标（区分投机步、熔断回退步、接受率、平均接受长度 τ 与 KV 回滚量）。"""
 
-    total_decode_steps: int = 0
-    spec_verify_steps: int = 0
-    fallback_decode_steps: int = 0
-    total_proposed_raw: int = 0
-    total_verified_draft_tokens: int = 0
-    total_truncated_tokens: int = 0
-    total_accepted_draft_tokens: int = 0
-    total_emitted_tokens: int = 0
-    rollback_blocks_freed: int = 0
-    acceptance_histogram: dict[int, int] = field(default_factory=dict)
+    total_decode_steps: int = 0             # 总解码步数，即整个生成过程中，目标大模型总共跑了多少步，通常等于下面两项之和
+    spec_verify_steps: int = 0              # 执行了投机验证的步数
+    fallback_decode_steps: int = 0          # 触发熔断或跳过投机，回退到普通解码的步数
+
+    total_proposed_raw: int = 0             # 草稿器原始提议的 Token 总数，通常等于下面两项之和
+    total_verified_draft_tokens: int = 0    # 经过截断后，实际送入大模型验证的草稿 Token 总数
+    total_truncated_tokens: int = 0         # 验证前被置信度调度截断丢弃的 Token 总数
+    total_accepted_draft_tokens: int = 0    # 通过大模型验证、最终被接受的草稿 Token 总数
+    total_emitted_tokens: int = 0           # 实际输出给用户的 Token 总数（被接受的草稿 + 大模型额外修正/生成的 1 个 Token）
+
+    rollback_blocks_freed: int = 0          # 草稿被拒绝后，KV Cache 回滚释放的物理块（Block）总数（对应 PagedAttention 内存管理）
+    acceptance_histogram: dict[int, int] = field(default_factory=dict)  # 接受长度直方图，格式为 {单次接受的草稿数: 出现次数}
 
     def record_verification(
         self,
@@ -75,6 +80,9 @@ class SpeculativeMetrics:
 
     @property
     def acceptance_rate(self) -> float:
+        """
+        草稿接受度
+        """
         if self.total_verified_draft_tokens == 0:
             return 0.0
         return self.total_accepted_draft_tokens / self.total_verified_draft_tokens
