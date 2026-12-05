@@ -2,6 +2,7 @@ from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.experimental.speculative.base import BaseDrafter, DraftProposal, SpeculativeMetrics
 from nanovllm.experimental.speculative.dspark_drafter import DSparkDrafter
+from nanovllm.experimental.speculative.eagle3_drafter import Eagle3Drafter
 from nanovllm.experimental.speculative.ngram_drafter import NgramDrafter
 from nanovllm.experimental.speculative.rejection_sampler import verify_draft_tokens
 from nanovllm.experimental.speculative.verification_scheduler import ConfidenceVerificationScheduler
@@ -19,6 +20,13 @@ def build_drafter(config: Config) -> BaseDrafter | None:
     if method == "dspark":
         assert config.spec_draft_model is not None
         return DSparkDrafter.from_pretrained(config.spec_draft_model)
+    if method == "eagle3":
+        assert config.spec_draft_model is not None
+        num_target_layers = getattr(config.hf_config, "num_hidden_layers", None)
+        return Eagle3Drafter.from_pretrained(
+            config.spec_draft_model,
+            num_target_layers=num_target_layers,
+        )
     raise ValueError(f"Unknown speculative_method: {method}")
 
 

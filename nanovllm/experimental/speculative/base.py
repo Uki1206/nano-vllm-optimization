@@ -73,6 +73,9 @@ class BaseDrafter(ABC):
     def on_seq_finished(self, seq_id: int) -> None:
         return None
 
+    def bind_target_model(self, target_model) -> None:
+        return None
+
     def clear_all_states(self) -> None:
         return None
 

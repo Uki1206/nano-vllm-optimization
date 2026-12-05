@@ -43,6 +43,8 @@ class LLMEngine:
             config.spec_capture_layers = tuple(drafter.target_layer_ids)
 
         self.model_runner = ModelRunner(config, 0, self.events) # 创建rank0 ModelRunner
+        if drafter is not None:
+            drafter.bind_target_model(self.model_runner.model)
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = build_scheduler(config)

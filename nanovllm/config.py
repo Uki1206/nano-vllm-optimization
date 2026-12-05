@@ -55,10 +55,12 @@ class Config:
         if self.kv_cache_budget_mb is not None and (not math.isfinite(self.kv_cache_budget_mb) or self.kv_cache_budget_mb <= 0):
             raise ValueError("kv_cache_budget_mb must be finite and positive")
         if self.speculative_method is not None:
-            if self.speculative_method not in ("ngram", "dspark"):
+            if self.speculative_method not in ("ngram", "dspark", "eagle3"):
                 raise ValueError(f"Unknown speculative_method: {self.speculative_method}")
-            if self.speculative_method == "dspark" and not self.spec_draft_model:
-                raise ValueError("spec_draft_model must be provided when speculative_method='dspark'")
+            if self.speculative_method in ("dspark", "eagle3") and not self.spec_draft_model:
+                raise ValueError(
+                    f"spec_draft_model must be provided when speculative_method='{self.speculative_method}'"
+                )
             if self.tensor_parallel_size != 1:
                 raise ValueError("speculative decoding currently requires tensor_parallel_size=1")
             if self.num_speculative_tokens < 1:
