@@ -62,11 +62,10 @@ for url in candidate_urls[:3]:
         break
 
 if not installed:
-    print("No exact GitHub release wheel found; trying pip install flash-attn --no-build-isolation ...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "flash-attn", "--no-build-isolation"])
-
-import flash_attn
-print("flash_attn ready:", flash_attn.__version__)
+    print("No prebuilt flash-attn wheel for this PyTorch/CUDA/Python build; nano-vLLM will use native PyTorch SDPA + Triton PagedAttention Decode.")
+else:
+    import flash_attn
+    print("flash_attn ready:", flash_attn.__version__)
 EOF
 
 echo "=== [3/3] Running M5 Real DSpark Benchmark ==="

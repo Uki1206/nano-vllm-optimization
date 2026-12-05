@@ -103,7 +103,9 @@ def run_capture_gate(target_dir: str, capture_layers: tuple[int, ...]) -> dict:
     llm = LLM(
         target_dir,
         enforce_eager=True,
-        gpu_memory_utilization=0.75,
+        gpu_memory_utilization=0.80,
+        max_num_seqs=64,
+        max_num_batched_tokens=4096,
         max_model_len=2048,
         spec_capture_layers=capture_layers,
     )
@@ -252,6 +254,8 @@ def main():
 
     base_common = dict(
         gpu_memory_utilization=args.gpu_util,
+        max_num_seqs=64,
+        max_num_batched_tokens=4096,
         max_model_len=args.max_model_len,
     )
 

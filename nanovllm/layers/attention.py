@@ -1,9 +1,17 @@
 import torch
 from torch import nn
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+try:
+    from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+    HAS_FLASH_ATTN = True
+except ImportError:
+    flash_attn_varlen_func = None
+    flash_attn_with_kvcache = None
+    HAS_FLASH_ATTN = False
+
 from nanovllm.experimental.quantization.kv_cache_int8 import (
     gather_dequant_kvcache_int8,
     paged_attention_decode_int8_triton,
@@ -11,6 +19,70 @@ from nanovllm.experimental.quantization.kv_cache_int8 import (
 )
 from nanovllm.kernels.paged_attention_decode import paged_attention_decode_triton
 from nanovllm.utils.context import get_context
+
+
+def _sdpa_varlen_fallback(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    softmax_scale: float,
+    block_table: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    当环境中无 flash-attn C++ 扩展（如 PyTorch 2.14 + CUDA 13 + Python 3.13）时的
+    原生 PyTorch SDPA 变长因果注意力回退路径，支持 Paged KV Block Table 寻址与 GQA。
+    """
+    cu_q = cu_seqlens_q.tolist()
+    cu_k = cu_seqlens_k.tolist()
+    out = torch.empty_like(q)
+    num_seqs = len(cu_q) - 1
+    use_gqa = q.size(1) != (k.size(2) if block_table is not None else k.size(1))
+
+    for b in range(num_seqs):
+        qs, qe = cu_q[b], cu_q[b + 1]
+        ks, ke = cu_k[b], cu_k[b + 1]
+        q_len = qe - qs
+        k_len = ke - ks
+        if q_len == 0:
+            continue
+
+        qb = q[qs:qe].transpose(0, 1).unsqueeze(0)  # [1, H_q, q_len, D]
+        if block_table is not None:
+            block_size = k.size(1)
+            num_blks = (k_len + block_size - 1) // block_size
+            blk_ids = block_table[b, :num_blks].long()
+            kb_flat = k[blk_ids].reshape(-1, k.size(2), k.size(3))[:k_len]
+            vb_flat = v[blk_ids].reshape(-1, v.size(2), v.size(3))[:k_len]
+            kb = kb_flat.transpose(0, 1).unsqueeze(0)
+            vb = vb_flat.transpose(0, 1).unsqueeze(0)
+        else:
+            kb = k[ks:ke].transpose(0, 1).unsqueeze(0)
+            vb = v[ks:ke].transpose(0, 1).unsqueeze(0)
+
+        if q_len == k_len:
+            attn_mask = None
+            is_causal = True
+        else:
+            offset = k_len - q_len
+            q_pos = torch.arange(offset, k_len, device=q.device)[:, None]
+            k_pos = torch.arange(k_len, device=q.device)[None, :]
+            attn_mask = k_pos <= q_pos
+            is_causal = False
+
+        ob = F.scaled_dot_product_attention(
+            qb,
+            kb,
+            vb,
+            attn_mask=attn_mask,
+            dropout_p=0.0,
+            is_causal=is_causal,
+            scale=softmax_scale,
+            enable_gqa=use_gqa,
+        )
+        out[qs:qe] = ob[0].transpose(0, 1)
+    return out
 
 
 """
@@ -134,10 +206,21 @@ class Attention(nn.Module):
                     block_table_arg = None
                 else:   
                     k, v = k_cache, v_cache
-            o = flash_attn_varlen_func(q, k, v,
-                                       max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
-                                       max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
-                                       softmax_scale=self.scale, causal=True, block_table=block_table_arg)
+            if HAS_FLASH_ATTN:
+                o = flash_attn_varlen_func(q, k, v,
+                                           max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
+                                           max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
+                                           softmax_scale=self.scale, causal=True, block_table=block_table_arg)
+            else:
+                o = _sdpa_varlen_fallback(
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q=context.cu_seqlens_q,
+                    cu_seqlens_k=context.cu_seqlens_k,
+                    softmax_scale=self.scale,
+                    block_table=block_table_arg,
+                )
         # 5. Decode 组：定长 q_len=1 Decode 路径，支持 CUDA Graph Replay
         else:
             # 当前 Token 的 KV 已经在步骤 3 写入 Cache
@@ -153,7 +236,7 @@ class Attention(nn.Module):
                     context_lens=context.context_lens,
                     scale=self.scale,
                 )
-            elif self.decode_attn_backend == "triton":
+            elif self.decode_attn_backend == "triton" or not HAS_FLASH_ATTN:
                 o = paged_attention_decode_triton(
                     q,
                     k_cache,
